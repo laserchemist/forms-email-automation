@@ -1,0 +1,71 @@
+name: FINAL Report (Fall 2026)
+
+# Manual only. Step 1: run with mode = "test_to_me" -> every email (instructors, CAs, admin)
+# is built and delivered ONLY to jonathan.m.smith@temple.edu; each subject says who would
+# really get it. Step 2: when you are happy, run with mode = "send_to_everyone" and type SEND.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'test_to_me = everything to Jonathan only | dry_run = build only, send nothing | send_to_everyone = REAL distribution'
+        type: choice
+        options:
+          - test_to_me
+          - dry_run
+          - send_to_everyone
+        default: test_to_me
+      confirm:
+        description: 'Only for send_to_everyone: type SEND'
+        type: string
+        default: ''
+      send_instructors:
+        description: 'Include instructor emails'
+        type: boolean
+        default: true
+      send_cas:
+        description: 'Include CA emails'
+        type: boolean
+        default: true
+
+jobs:
+  final-report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Refuse real send without confirmation
+        if: ${{ inputs.mode == 'send_to_everyone' && inputs.confirm != 'SEND' }}
+        run: |
+          echo "send_to_everyone needs the word SEND in the confirm box." && exit 1
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - run: pip install -r requirements.txt
+
+      - name: Build and send the final report
+        env:
+          FINAL_REPORT: 'true'
+          EMAIL_USER: ${{ secrets.EMAIL_USER }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          # the ONLY trusted data source: meetings.json on OneDrive
+          MEETINGS_SOURCE: json
+          MEETINGS_JSON_URL: ${{ secrets.MEETINGS_JSON_URL }}
+          EXCLUDE_STUDENTS: ${{ secrets.EXCLUDE_STUDENTS || vars.EXCLUDE_STUDENTS }}
+          # hub hours (whole semester) come from the "Weekly activity" tab
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          ACTIVITY_SHEET_ID: ${{ vars.ACTIVITY_SHEET_ID || secrets.ACTIVITY_SHEET_ID }}
+          ADMIN_EMAIL: jonathan.m.smith@temple.edu
+          SEMESTER_START: ${{ vars.SEMESTER_START || '2026-08-24' }}
+          SEMESTER_END: '2026-12-12'
+          MEETING_FORM_URL: ${{ vars.MEETING_FORM_URL || 'https://forms.cloud.microsoft/r/5zNSiU70si?origin=QRCode' }}
+          SEND_INSTRUCTORS: ${{ inputs.send_instructors }}
+          SEND_CAS: ${{ inputs.send_cas }}
+          TEST_RECIPIENT: ${{ inputs.mode == 'test_to_me' && 'jonathan.m.smith@temple.edu' || '' }}
+          DRY_RUN: ${{ inputs.mode == 'dry_run' && 'true' || 'false' }}
+          CONFIRM_SEND: ${{ inputs.mode == 'send_to_everyone' && inputs.confirm || '' }}
+        run: python weekly_instructor_reports.py
+
+      # No artifact upload on purpose: previews/CSVs contain student names and this repo may be public.
