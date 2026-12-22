@@ -53,7 +53,7 @@ jobs:
           # the ONLY trusted data source: meetings.json on OneDrive
           MEETINGS_SOURCE: json
           MEETINGS_JSON_URL: ${{ secrets.MEETINGS_JSON_URL }}
-          EXCLUDE_STUDENTS: ${{ secrets.EXCLUDE_STUDENTS || vars.EXCLUDE_STUDENTS }}
+          EXCLUDE_STUDENTS: ${{ vars.EXCLUDE_STUDENTS || 'jonathan|smith,test jon|smith,test jonathan|smith' }}
           # hub hours (whole semester) come from the "Weekly activity" tab
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
           ACTIVITY_SHEET_ID: ${{ vars.ACTIVITY_SHEET_ID || secrets.ACTIVITY_SHEET_ID }}
