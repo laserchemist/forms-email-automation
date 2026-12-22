@@ -1,8 +1,8 @@
 name: Weekly Meeting Reports
 
 on:
-  schedule:
-    - cron: '0 11 * * 1'        # Mondays 11:00 UTC = 7:00 AM Eastern (6:00 AM in winter)
+  #schedule:
+  #  - cron: '0 11 * * 1'        # Mondays 11:00 UTC = 7:00 AM Eastern (6:00 AM in winter)
   workflow_dispatch:
     inputs:
       dry_run:
@@ -36,7 +36,7 @@ jobs:
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           # Data source: repo variable MEETINGS_SOURCE = json | email | xlsx | sheet  (default: sheet)
-          MEETINGS_SOURCE: ${{ vars.MEETINGS_SOURCE || 'sheet' }}
+          MEETINGS_SOURCE: ${{ vars.MEETINGS_SOURCE || 'json' }}
           EXCLUDE_STUDENTS: ${{ vars.EXCLUDE_STUDENTS || 'jonathan|smith,test jon|smith,test jonathan|smith' }}
           MEETINGS_JSON_URL: ${{ secrets.MEETINGS_JSON_URL }}   # only for MEETINGS_SOURCE=json
           MEETINGS_XLSX_URL: ${{ secrets.MEETINGS_XLSX_URL }}   # only for MEETINGS_SOURCE=xlsx
