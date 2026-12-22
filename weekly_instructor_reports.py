@@ -549,6 +549,40 @@ Automated report &middot; generated {datetime.now(ET).strftime('%b %d, %Y %I:%M 
     def _fmt(x, nd=1):
         return "–" if x is None or pd.isna(x) else f"{x:.{nd}f}"
 
+    def _course_wide(self):
+        """All sections combined: totals, meetings per section, meetings per staff member."""
+        full = getattr(self, "full_df", None)
+        if full is None or full.empty:
+            return ""
+        wk = self.in_week(full)
+        sec_rows = []
+        for sec in sorted(set(full["section"]) | set(self.instructors)):
+            if not sec:
+                continue
+            sd = full[full["section"] == sec]
+            inst = self.instructors.get(sec, {}).get("instructor", "–")
+            sec_rows.append([sec, inst, len(sd), sd["student"].nunique(), int((wk["section"] == sec).sum())])
+        sec_rows.append(["All sections", "", len(full), full["student"].nunique(), len(wk)])
+        counts = full.groupby("person").size()
+        names = {p: p for p in counts.index if p}
+        for ca in self.cas.values():                      # CAs with no meetings still appear
+            if not any(p.lower() in ca["aliases"] for p in names):
+                names[ca["name"]] = ca["name"]
+        ppl_rows = []
+        for p in sorted(names, key=str.lower):            # alphabetical: no ranking of people
+            sub = full[full["person"] == p]
+            ppl_rows.append([p, len(sub), sub["student"].nunique(), sub["section"].nunique(),
+                             int((wk["person"] == p).sum())])
+        return (f"<h3 style='color:{NAVY};'>Across all sections of the course</h3>"
+                + self._cards([(len(full), "Meetings, all sections", NAVY),
+                               (full["student"].nunique(), "Students, all sections", NAVY),
+                               (len(wk), f"Meetings, {self.wk_lbl.lower()}", GREEN)])
+                + self._table(["Section", "Instructor", "Semester meetings", "Students", self.wk_lbl], sec_rows,
+                              highlight_cols=(4,))
+                + f"<p style='font-size:13px;margin:10px 0 0;'><b>Meetings by CA and instructor, across all sections</b></p>"
+                + self._table(["Meeting person", "Semester meetings", "Students", "Sections", self.wk_lbl], ppl_rows,
+                              highlight_cols=(4,)))
+
     # ----------------------------------------------------------------------- instructor email
     def build_instructor(self, name, email, course, sections, all_df):
         wk = self.in_week(all_df)
@@ -590,6 +624,7 @@ Automated report &middot; generated {datetime.now(ET).strftime('%b %d, %Y %I:%M 
               (s['total'], 'Meetings this semester', NAVY), (s['students'], 'Students this semester', NAVY)])}
 <h3 style="color:{NAVY};">Your sections</h3>
 {self._table(['Section', 'Semester meetings', 'Semester students', self.wk_lbl, f'Students, {self.wk_lbl.lower()}'], rows, highlight_cols=(3, 4))}
+{self._course_wide()}
 {hub_html}
 <h3 style="color:{NAVY};">Who your students met with</h3>
 <ul style="margin:4px 0 12px 18px;padding:0;font-size:13px;">{by_person}</ul>
@@ -859,6 +894,7 @@ material – please do not share it outside the teaching team.</p>"""
             problems.append(f"{self.bad_dates} sheet rows had unreadable dates and were skipped")
 
         s_all = self.summarize(df, self.in_week(df))
+        self.full_df = df
         stamp = self.now.strftime("%Y%m%d")
         self.load_activity(df, problems)
 
