@@ -493,6 +493,18 @@ Automated report &middot; generated {datetime.now(ET).strftime('%b %d, %Y %I:%M 
             return f"Fall 2026 &middot; {self.semester_start.strftime('%b %d')} – {self.semester_end.strftime('%b %d, %Y')}"
         return f"{self.week_start.strftime('%b %d')} – {self.now.strftime('%b %d, %Y')}"
 
+    def _missing_ask(self, who):
+        """Final report: ask for meetings that were recorded outside the form."""
+        if not self.final:
+            return ""
+        me = escape(self.admin_email or "jonathan.m.smith@temple.edu")
+        who_txt = "you" if who == "ca" else "you or your students"
+        return (f"<table width='100%' cellspacing='0' cellpadding='0' style='margin:14px 0;background:#fff7e6;"
+                f"border:1px solid #f1d9a8;'><tr><td style='padding:14px 16px;font-size:13px;line-height:1.55;'>"
+                f"<b>Did a meeting get recorded somewhere else?</b> If {who_txt} kept notes or a separate record of "
+                f"meetings that are not in the totals above, please <b>email me at "
+                f"<a href='mailto:{me}'>{me}</a></b> and I will update the record.</td></tr></table>")
+
     def _final_banner(self, who="instructor"):
         """Message shown at the top of every FINAL report email."""
         if not self.final:
@@ -546,7 +558,8 @@ Automated report &middot; generated {datetime.now(ET).strftime('%b %d, %Y %I:%M 
 
         inner = f"""
 {self._final_banner("instructor")}
-<p style="margin-top:0;">Hello {escape(name)}, here is the {"complete" if self.final else ""} meeting activity for students in your section(s) of
+{self._missing_ask("instructor")}
+<p style="margin-top:0;">Hello {escape(name)}, here is the {"complete record of meetings and JupyterHub engagement" if self.final else "meeting activity"} for students in your section(s) of
 <b>{escape(course)}</b> {"for the whole semester, with the final week (" + self.week_start.strftime("%b %d").replace(" 0", " ") + " – " + self.now.strftime("%b %d").replace(" 0", " ") + ") highlighted." if self.final else "since the semester began, with the past seven days highlighted."}</p>
 {self._cards([(s['total'], 'Meetings this semester', NAVY), (s['students'], 'Students this semester', NAVY),
               (s['week_total'], f'Meetings, {self.wk_lbl.lower()}', GREEN), (s['week_students'], f'Students, {self.wk_lbl.lower()}', GREEN)]
@@ -597,6 +610,8 @@ Student names are for instructional use only – please do not forward.</p>"""
                        "please have them (or you) submit the form – and it only counts if your name is selected.</p>")
 
         week_rows = [[p, int(s_all['week_by_person'].get(p, 0)), n] for p, n in s_all["by_person"].items()]  # noqa
+        if self.final:
+            week_rows.sort(key=lambda r: str(r[0]).lower())
         week_tbl = self._table(["Staff member", self.wk_lbl, "Semester"], week_rows, highlight_cols=(1,))
 
         reminders = "" if self.final else f"""
@@ -616,18 +631,16 @@ Student names are for instructional use only – please do not forward.</p>"""
 <img src="cid:qr" alt="Meeting form QR code" width="170" style="display:block;">
 </td></tr></table>"""
 
-        rank_txt = ""
-        mine_names = [p for p in team_rank if p.lower() in ca["aliases"]]
-        if mine_names:
-            rank_txt = f" You are #{team_rank.index(mine_names[0]) + 1} of {len(team_rank)} people on the log."
+        rank_txt = ""      # no ranking of people
 
         hub_ca = ""
         if self.final and hss is not None:
             hub_ca, self.hub_png, _ = hss.block(self, self.hub_sem, "class", None, self.hub_note)
         inner = f"""
 {self._final_banner("ca")}
-<p style="margin-top:0;">Hi {escape(ca['name'])} – {"thank you for all the time you put in with students this semester. Here is how the class finished and your final totals." if self.final else "thank you for the time you put in with students. Here is how the whole class looked this past week and how your own meetings are adding up."}</p>
+<p style="margin-top:0;">Hi {escape(ca['name'])} – {"thank you for all the time you put in with students this semester. We have a record of the meetings logged and of student engagement on the JupyterHub; here is how the class finished and your final totals." if self.final else "thank you for the time you put in with students. Here is how the whole class looked this past week and how your own meetings are adding up."}</p>
 {reminders}
+{self._missing_ask("ca")}
 <h3 style="color:{NAVY};margin-bottom:4px;">Your meetings</h3>
 {self._cards([(sm['total'], 'You – semester total', ORANGE), (sm['students'], 'Different students, semester', ORANGE),
               (sm['week_total'], f'You – {self.wk_lbl.lower()}', NAVY), (sm['week_students'], f'Students, {self.wk_lbl.lower()}', NAVY)]
