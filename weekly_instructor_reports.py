@@ -84,6 +84,7 @@ log = logging.getLogger("weekly")
 HERE = Path(__file__).resolve().parent
 ET = ZoneInfo("America/New_York")          # sheet times are Eastern; GitHub runners are UTC
 DEFAULT_FORM_URL = "https://forms.cloud.microsoft/r/5zNSiU70si?origin=QRCode"
+DEFAULT_CA_SURVEY_URL = "https://forms.cloud.microsoft/r/g5GE3H3SN9"
 QR_PATH = HERE / "assets" / "meeting_form_qr.png"
 
 COL = {
@@ -493,6 +494,26 @@ Automated report &middot; generated {datetime.now(ET).strftime('%b %d, %Y %I:%M 
             return f"Fall 2026 &middot; {self.semester_start.strftime('%b %d')} – {self.semester_end.strftime('%b %d, %Y')}"
         return f"{self.week_start.strftime('%b %d')} – {self.now.strftime('%b %d, %Y')}"
 
+    def _ca_survey(self, who):
+        """Final report: Spring 2027 Course Assistant survey (green box)."""
+        if not self.final:
+            return ""
+        url = escape(os.getenv("CA_SURVEY_URL") or DEFAULT_CA_SURVEY_URL)
+        if who == "ca":
+            msg = ("Are you available, or interested, in being a Course Assistant again in <b>Spring 2027</b>? "
+                   "Please fill out this short survey. If you know an outstanding student who would make a good "
+                   "CA, please pass the link along to them too.")
+        else:
+            msg = ("We are recruiting Course Assistants for <b>Spring 2027</b>. Please share this survey with "
+                   "outstanding students from your sections who would make good CAs, and encourage them to fill it out.")
+        return (f"<table width='100%' cellspacing='0' cellpadding='0' style='margin:14px 0;background:#e3f4e8;"
+                f"border:2px solid #2e9d5b;'><tr><td style='padding:16px 18px;font-size:13px;line-height:1.55;'>"
+                f"<div style='font-size:16px;font-weight:bold;color:#1d6b3a;margin-bottom:6px;'>"
+                f"Spring 2027 Course Assistants – we would love to hear from you</div>{msg}<br>"
+                f"<a href='{url}' style='display:inline-block;margin-top:10px;background:#2e9d5b;color:#ffffff;"
+                f"text-decoration:none;padding:9px 18px;border-radius:4px;font-size:13px;font-weight:bold;'>"
+                f"Spring 2027 EDS Course Assistant Survey – fill out form</a></td></tr></table>")
+
     def _missing_ask(self, who):
         """Final report: ask for meetings that were recorded outside the form."""
         if not self.final:
@@ -558,6 +579,7 @@ Automated report &middot; generated {datetime.now(ET).strftime('%b %d, %Y %I:%M 
 
         inner = f"""
 {self._final_banner("instructor")}
+{self._ca_survey("instructor")}
 {self._missing_ask("instructor")}
 <p style="margin-top:0;">Hello {escape(name)}, here is the {"complete record of meetings and JupyterHub engagement" if self.final else "meeting activity"} for students in your section(s) of
 <b>{escape(course)}</b> {"for the whole semester, with the final week (" + self.week_start.strftime("%b %d").replace(" 0", " ") + " – " + self.now.strftime("%b %d").replace(" 0", " ") + ") highlighted." if self.final else "since the semester began, with the past seven days highlighted."}</p>
@@ -640,6 +662,7 @@ Student names are for instructional use only – please do not forward.</p>"""
 {self._final_banner("ca")}
 <p style="margin-top:0;">Hi {escape(ca['name'])} – {"thank you for all the time you put in with students this semester. We have a record of the meetings logged and of student engagement on the JupyterHub; here is how the class finished and your final totals." if self.final else "thank you for the time you put in with students. Here is how the whole class looked this past week and how your own meetings are adding up."}</p>
 {reminders}
+{self._ca_survey("ca")}
 {self._missing_ask("ca")}
 <h3 style="color:{NAVY};margin-bottom:4px;">Your meetings</h3>
 {self._cards([(sm['total'], 'You – semester total', ORANGE), (sm['students'], 'Different students, semester', ORANGE),
