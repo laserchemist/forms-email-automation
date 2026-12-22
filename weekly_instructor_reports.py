@@ -2,8 +2,9 @@
 """
 Weekly meeting reports for EDS (Fall 2026).
 
-Reads the "Student Meetings" Google Sheet (filled by Microsoft Form -> Power Automate)
-and sends three kinds of email:
+Reads meetings.json on OneDrive (written by Power Automate from the Microsoft Form) through
+meetings_source.fetch_raw -- the ONLY trusted source; the old Google Sheet is no longer updated.
+Sends three kinds of email:
 
   1. Instructors   - their own sections: semester + this week, who students met, charts,
                       and (with student_activity.py) JupyterHub hours + office visits per student
@@ -13,8 +14,12 @@ and sends three kinds of email:
 
 Configuration (environment variables)
   EMAIL_USER, EMAIL_PASSWORD     Gmail sender + app password          (required to send)
-  GOOGLE_SHEET_ID                new Fall sheet id                    (required unless --csv)
-  GOOGLE_CREDENTIALS_JSON        service-account JSON                 (required unless --csv)
+  MEETINGS_SOURCE=json           + MEETINGS_JSON_URL (secret)         (required unless --csv)
+  GOOGLE_CREDENTIALS_JSON        service account, only used for the hub-activity tab
+  ACTIVITY_SHEET_ID              Sheet holding the "Weekly activity" tab (hub hours, final report)
+  SEMESTER_END                   YYYY-MM-DD inclusive, later rows are ignored (default 2026-12-12)
+  FINAL_REPORT                   "true" -> end-of-semester report (corrected totals, thank-you,
+                                 semester hub summary); needs TEST_RECIPIENT, DRY_RUN or CONFIRM_SEND=SEND
   ADMIN_EMAIL                    gets the summary (default: EMAIL_USER)
   SEMESTER_START                 YYYY-MM-DD, earlier rows are ignored (default 2026-08-24)
   MEETING_FORM_URL               link shown with the QR code
@@ -57,6 +62,14 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
+
+import meetings_source                 # noqa: E402  (meetings.json loader)
+
+try:
+    import hub_semester_summary as hss   # noqa: E402  (semester hub usage, final report)
+except Exception as _e:
+    hss = None
+    HSS_IMPORT_ERROR = str(_e)
 
 try:                                   # JupyterHub hours + matched visits (optional)
     import student_activity as sa      # noqa: E402
@@ -117,16 +130,31 @@ class Reporter:
         self.test_to = (os.getenv("TEST_RECIPIENT") or "").strip()
         self.form_url = os.getenv("MEETING_FORM_URL") or DEFAULT_FORM_URL
         self.semester_start = pd.Timestamp(os.getenv("SEMESTER_START") or "2026-08-24")
+        # last day of the semester, inclusive (Fall 2026 ended Dec 12)
+        self.semester_end = (pd.Timestamp(os.getenv("SEMESTER_END") or "2026-12-12")
+                             + pd.Timedelta(days=1) - pd.Timedelta(seconds=1))
+        self.final = env_flag("FINAL_REPORT", False)
+        self.load_stats = {}
         self.dry_run = dry_run or env_flag("DRY_RUN", False)
         self.csv_path = csv_path
         self.now = now_et()
+        if self.final:                       # the report describes the semester as it ended
+            self.now = self.semester_end
+        elif self.now > self.semester_end:   # never count anything after the semester
+            self.now = self.semester_end
         self.week_start = self.now - timedelta(days=7)
+        if self.final:                       # final week = the last 7 calendar days, Dec 6 - Dec 12
+            self.week_start = self.semester_end.normalize() - timedelta(days=6)
+        self.wk_lbl = "Final week" if self.final else "This week"
+        self.hub_sem = None                  # semester hub usage (final report)
         self.instructors = self.load_instructors()
         self.cas = self.load_cas()
         self.activity = None        # student_activity.load_week_activity() result
         self.hub_csv = None         # per-student activity CSV for the current instructor
         self.hub_png = None         # 7-day hub-hours histogram for the current instructor
-        self.hub_csv_name = f"hub_hours_and_visits_7days_{self.now:%Y%m%d}.csv"
+        self.hub_csv_name = ("hub_hours_by_week_fall2026.csv" if self.final
+                             else f"hub_hours_and_visits_7days_{self.now:%Y%m%d}.csv")
+        self.hub_note = ""
 
     # ---- mappings
     def _read_cfg(self, name):
@@ -186,24 +214,9 @@ class Reporter:
         if self.csv_path:
             raw = pd.read_csv(self.csv_path, dtype=str).fillna("")
         else:
-            import gspread
-            from google.oauth2.service_account import Credentials
-            if not (self.creds_json and self.sheet_id):
-                raise RuntimeError("GOOGLE_SHEET_ID / GOOGLE_CREDENTIALS_JSON not set")
-            creds = Credentials.from_service_account_info(
-                json.loads(self.creds_json),
-                scopes=["https://www.googleapis.com/auth/spreadsheets.readonly",
-                        "https://www.googleapis.com/auth/drive.readonly"])
-            ws = gspread.authorize(creds).open_by_key(self.sheet_id).sheet1
-            vals = ws.get_all_values()
-            if len(vals) < 2:
+            raw = meetings_source.fetch_raw(self.sheet_id, self.creds_json)
+            if raw is None or raw.empty:
                 return pd.DataFrame()
-            h = self._header_row(vals)
-            if h:
-                log.warning("Header found on sheet row %d, not row 1 (sheet sorted with header?) — handled", h + 1)
-            width = len(vals[h])
-            rows = [list(r) + [""] * (width - len(r)) for i, r in enumerate(vals) if i != h]
-            raw = pd.DataFrame([r[:width] for r in rows], columns=[norm(c) for c in vals[h]])
         raw.columns = [norm(c) for c in raw.columns]
         log.info("Loaded %d raw rows", len(raw))
 
@@ -230,9 +243,13 @@ class Reporter:
             log.warning("%d rows have unparseable dates and were dropped", bad)
         df = df.dropna(subset=["datetime"])
         before = len(df)
-        df = df[df["datetime"] >= self.semester_start]
-        log.info("%d rows on/after %s (%d older rows ignored)",
-                 len(df), self.semester_start.date(), before - len(df))
+        n_before_start = int((df["datetime"] < self.semester_start).sum())
+        n_after_end = int((df["datetime"] > self.semester_end).sum())
+        df = df[(df["datetime"] >= self.semester_start) & (df["datetime"] <= self.semester_end)]
+        self.load_stats = {"rows": len(raw), "bad_dates": bad, "before_start": n_before_start,
+                           "after_end": n_after_end, "counted": len(df)}
+        log.info("%d rows between %s and %s (%d before, %d after ignored)", len(df),
+                 self.semester_start.date(), self.semester_end.date(), n_before_start, n_after_end)
 
         df["section"] = df[COL["section"]]
         df["person"] = df[COL["person"]]
@@ -353,7 +370,7 @@ class Reporter:
         wp = wk_df.groupby("person").size().reindex(bp.index, fill_value=0)
         y = range(len(bp))
         ax[1, 0].barh([i + 0.2 for i in y], bp.values, height=0.4, color=NAVY, label="Semester")
-        ax[1, 0].barh([i - 0.2 for i in y], wp.values, height=0.4, color=TEAL, label="This week")
+        ax[1, 0].barh([i - 0.2 for i in y], wp.values, height=0.4, color=TEAL, label=self.wk_lbl)
         ax[1, 0].set_yticks(list(y))
         ax[1, 0].set_yticklabels(bp.index, fontsize=9)
         self._style(ax[1, 0], "Who your students met with", xlabel="Meetings")
@@ -362,7 +379,7 @@ class Reporter:
         self._int_axis(ax[1, 0], "x")
         ax[1, 0].legend(fontsize=8, frameon=False, loc="lower right")
 
-        self._daily_week(ax[1, 1], wk_df, "Last 7 days")
+        self._daily_week(ax[1, 1], wk_df, "Final week of the semester" if self.final else "Last 7 days")
         fig.tight_layout(rect=[0, 0, 1, 0.96])
         return self._png(fig)
 
@@ -393,7 +410,7 @@ class Reporter:
         ax[1, 0].barh([i - 0.2 for i in y], wp.values, height=0.4, color=TEAL)
         ax[1, 0].set_yticks(y)
         ax[1, 0].set_yticklabels(bp.index, fontsize=9)
-        self._style(ax[1, 0], "Meetings by staff member (dark = semester, teal = this week)", xlabel="Meetings")
+        self._style(ax[1, 0], f"Meetings by staff member (dark = semester, teal = {self.wk_lbl.lower()})", xlabel="Meetings")
         ax[1, 0].grid(True, axis="x", alpha=0.3)
         ax[1, 0].grid(False, axis="y")
         self._int_axis(ax[1, 0], "x")
@@ -472,7 +489,28 @@ Automated report &middot; generated {datetime.now(ET).strftime('%b %d, %Y %I:%M 
 </table></td></tr></table></body></html>"""
 
     def _period(self):
+        if self.final:
+            return f"Fall 2026 &middot; {self.semester_start.strftime('%b %d')} – {self.semester_end.strftime('%b %d, %Y')}"
         return f"{self.week_start.strftime('%b %d')} – {self.now.strftime('%b %d, %Y')}"
+
+    def _final_banner(self, who="instructor"):
+        """Message shown at the top of every FINAL report email."""
+        if not self.final:
+            return ""
+        extra = {"instructor": "Every number below covers the whole semester, "
+                               f"{self.semester_start.strftime('%b %d')} – {self.semester_end.strftime('%b %d, %Y')}.",
+                 "ca": "Every number below covers the whole semester, "
+                       f"{self.semester_start.strftime('%b %d')} – {self.semester_end.strftime('%b %d, %Y')}, "
+                       "including all the meetings you logged.",
+                 "admin": "Reconciliation with the earlier reports is shown below."}[who]
+        return (f"<table width='100%' cellspacing='0' cellpadding='0' style='margin:0 0 18px;background:#eaf4ec;"
+                f"border:1px solid #b9dcc2;'><tr><td style='padding:16px 18px;'>"
+                f"<div style='font-size:16px;font-weight:bold;color:#1d6b3a;'>This is the FINAL report for Fall 2026</div>"
+                f"<p style='margin:8px 0 6px;font-size:13px;line-height:1.55;'>The totals in this report have been "
+                f"<b>corrected</b>. Earlier weekly reports were built from an out-of-date copy of the meeting log and "
+                f"<b>undercounted</b> meetings; this one uses the complete record. {extra}</p>"
+                f"<p style='margin:6px 0 0;font-size:13px;line-height:1.55;'>Thank you for being part of a great "
+                f"semester for the students.</p></td></tr></table>")
 
     @staticmethod
     def _fmt(x, nd=1):
@@ -489,13 +527,17 @@ Automated report &middot; generated {datetime.now(ET).strftime('%b %d, %Y %I:%M 
             rows.append([sec, len(sd), sd["student"].nunique(), len(sw), sw["student"].nunique()])
         rows.append(["Total", s["total"], s["students"], s["week_total"], s["week_students"]])
         by_person = "".join(
-            f"<li>{escape(p)}: {n} total, {int(s['week_by_person'].get(p, 0))} this week</li>"
+            f"<li>{escape(p)}: {n} total, {int(s['week_by_person'].get(p, 0))} {self.wk_lbl.lower()}</li>"
             for p, n in s["by_person"].items())
         types = ", ".join(f"{escape(str(k))} {v}" for k, v in s["week_by_type"].items()) or "none"
 
         # JupyterHub hours + matched office visits for these sections' roster students
         hub_html, self.hub_csv, self.hub_png = "", None, None
-        if sa is not None and self.activity is not None:
+        if self.final:
+            if hss is not None:
+                hub_html, self.hub_png, self.hub_csv = hss.block(self, self.hub_sem, "instructor", sections,
+                                                                  self.hub_note)
+        elif sa is not None and self.activity is not None:
             try:
                 hub_html, self.hub_csv, self.hub_png = sa.instructor_block(
                     self, self.activity, sections, csv_name=self.hub_csv_name)
@@ -503,22 +545,27 @@ Automated report &middot; generated {datetime.now(ET).strftime('%b %d, %Y %I:%M 
                 log.error("Hub activity block failed for %s: %s", name, e)
 
         inner = f"""
-<p style="margin-top:0;">Hello {escape(name)}, here is the meeting activity for students in your section(s) of
-<b>{escape(course)}</b> since the semester began, with the past seven days highlighted.</p>
-{self._cards([(s['week_total'], 'Meetings this week', GREEN), (s['week_students'], 'Students this week', GREEN),
+{self._final_banner("instructor")}
+<p style="margin-top:0;">Hello {escape(name)}, here is the {"complete" if self.final else ""} meeting activity for students in your section(s) of
+<b>{escape(course)}</b> {"for the whole semester, with the final week (" + self.week_start.strftime("%b %d").replace(" 0", " ") + " – " + self.now.strftime("%b %d").replace(" 0", " ") + ") highlighted." if self.final else "since the semester began, with the past seven days highlighted."}</p>
+{self._cards([(s['total'], 'Meetings this semester', NAVY), (s['students'], 'Students this semester', NAVY),
+              (s['week_total'], f'Meetings, {self.wk_lbl.lower()}', GREEN), (s['week_students'], f'Students, {self.wk_lbl.lower()}', GREEN)]
+             if self.final else
+             [(s['week_total'], 'Meetings this week', GREEN), (s['week_students'], 'Students this week', GREEN),
               (s['total'], 'Meetings this semester', NAVY), (s['students'], 'Students this semester', NAVY)])}
 <h3 style="color:{NAVY};">Your sections</h3>
-{self._table(['Section', 'Semester meetings', 'Semester students', 'This week', 'Students this week'], rows, highlight_cols=(3, 4))}
+{self._table(['Section', 'Semester meetings', 'Semester students', self.wk_lbl, f'Students, {self.wk_lbl.lower()}'], rows, highlight_cols=(3, 4))}
 {hub_html}
 <h3 style="color:{NAVY};">Who your students met with</h3>
 <ul style="margin:4px 0 12px 18px;padding:0;font-size:13px;">{by_person}</ul>
-<p style="font-size:13px;">This week by type: {types}. Average rating this week: <b>{self._fmt(s['week_rating'])}</b>
+<p style="font-size:13px;">{self.wk_lbl} by type: {types}. Average rating, {self.wk_lbl.lower()}: <b>{self._fmt(s['week_rating'])}</b>
 (semester {self._fmt(s['avg_rating'])}, on a 1–5 scale).</p>
 <img src="cid:chart" alt="Charts" style="width:100%;max-width:676px;">
 {"<img src='cid:wordcloud' alt='Topics' style='width:100%;max-width:676px;'>" if self.wordcloud_png else ""}
-<p style="font-size:12px;color:#666;">Attached: this week's meeting list (CSV){f" and <b>{self.hub_csv_name}</b> – each student's 7-day hub hours (time their JupyterHub server was running in the last 7 days) and office visits" if self.hub_csv else ""}.
+<p style="font-size:12px;color:#666;">Attached: {"the complete semester meeting list for your sections (CSV)" if self.final else "this week's meeting list (CSV)"}{f" and <b>{self.hub_csv_name}</b> – each student's weekly and total hub hours (time their JupyterHub server was running)" if (self.hub_csv and self.final) else (f" and <b>{self.hub_csv_name}</b> – each student's 7-day hub hours (time their JupyterHub server was running in the last 7 days) and office visits" if self.hub_csv else "")}.
 Student names are for instructional use only – please do not forward.</p>"""
-        return (self._wrap("Weekly Meeting Report", f"{escape(course)} &middot; {self._period()}", inner), s, wk)
+        return (self._wrap("Final Meeting Report" if self.final else "Weekly Meeting Report",
+                           f"{escape(course)} &middot; {self._period()}", inner), s, wk)
 
     # ----------------------------------------------------------------------- CA email
     def build_ca(self, ca, all_df, s_all):
@@ -528,21 +575,31 @@ Student names are for instructional use only – please do not forward.</p>"""
         team_rank = s_all["by_person"].index.tolist()
         wk_all = s_all["week_total"]
 
-        if len(mine_wk):
+        if self.final and len(mine):
+            show = mine.sort_values("datetime", ascending=False).head(10)
+            mrows = [[r["datetime"].strftime("%a %m/%d %I:%M %p").replace(" 0", " "),
+                      f"{r[COL['first']]} {r[COL['last']][:1]}.", r["section"],
+                      r[COL["type"]] or "–", (r[COL["topic"]] or "–")[:50]] for _, r in show.iterrows()]
+            my_list = ("<p style='font-size:12px;color:#666;margin:6px 0 0;'>Your ten most recent meetings:</p>"
+                       + self._table(["When", "Student", "Section", "Type", "Topic"], mrows))
+        elif len(mine_wk):
             show = mine_wk.sort_values("datetime", ascending=False).head(15)
             mrows = [[r["datetime"].strftime("%a %m/%d %I:%M %p").replace(" 0", " "),
                       f"{r[COL['first']]} {r[COL['last']][:1]}.", r["section"],
                       r[COL["type"]] or "–", (r[COL["topic"]] or "–")[:50]] for _, r in show.iterrows()]
             my_list = self._table(["When", "Student", "Section", "Type", "Topic"], mrows)
+        elif self.final:
+            my_list = ("<p style='font-size:13px;color:#555;'>No meetings were logged under your name this "
+                       "semester. If you did meet with students, thank you for being available to them.</p>")
         else:
             my_list = ("<p style='background:#fff7e6;border-left:4px solid #e08a1e;padding:10px 12px;font-size:13px;'>"
                        "No meetings are recorded under your name in the last 7 days. If you met with students, "
                        "please have them (or you) submit the form – and it only counts if your name is selected.</p>")
 
-        week_rows = [[p, int(s_all['week_by_person'].get(p, 0)), n] for p, n in s_all["by_person"].items()]
-        week_tbl = self._table(["Staff member", "This week", "Semester"], week_rows, highlight_cols=(1,))
+        week_rows = [[p, int(s_all['week_by_person'].get(p, 0)), n] for p, n in s_all["by_person"].items()]  # noqa
+        week_tbl = self._table(["Staff member", self.wk_lbl, "Semester"], week_rows, highlight_cols=(1,))
 
-        reminders = f"""
+        reminders = "" if self.final else f"""
 <table width="100%" cellspacing="0" cellpadding="0" style="margin:18px 0;background:#fff7e6;border:1px solid #f1d9a8;">
 <tr><td style="padding:16px;" valign="top">
 <div style="font-size:16px;font-weight:bold;color:#8a5a00;">Please record every meeting</div>
@@ -564,24 +621,35 @@ Student names are for instructional use only – please do not forward.</p>"""
         if mine_names:
             rank_txt = f" You are #{team_rank.index(mine_names[0]) + 1} of {len(team_rank)} people on the log."
 
+        hub_ca = ""
+        if self.final and hss is not None:
+            hub_ca, self.hub_png, _ = hss.block(self, self.hub_sem, "class", None, self.hub_note)
         inner = f"""
-<p style="margin-top:0;">Hi {escape(ca['name'])} – thank you for the time you put in with students. Here is how the
-whole class looked this past week and how your own meetings are adding up.</p>
+{self._final_banner("ca")}
+<p style="margin-top:0;">Hi {escape(ca['name'])} – {"thank you for all the time you put in with students this semester. Here is how the class finished and your final totals." if self.final else "thank you for the time you put in with students. Here is how the whole class looked this past week and how your own meetings are adding up."}</p>
 {reminders}
 <h3 style="color:{NAVY};margin-bottom:4px;">Your meetings</h3>
-{self._cards([(sm['week_total'], 'You – this week', ORANGE), (sm['week_students'], 'Students you met this week', ORANGE),
+{self._cards([(sm['total'], 'You – semester total', ORANGE), (sm['students'], 'Different students, semester', ORANGE),
+              (sm['week_total'], f'You – {self.wk_lbl.lower()}', NAVY), (sm['week_students'], f'Students, {self.wk_lbl.lower()}', NAVY)]
+             if self.final else
+             [(sm['week_total'], 'You – this week', ORANGE), (sm['week_students'], 'Students you met this week', ORANGE),
               (sm['total'], 'You – semester total', NAVY), (sm['students'], 'Different students, semester', NAVY)])}
-<p style="font-size:12px;color:#666;margin:2px 0 8px;">Average rating on your meetings: this week {self._fmt(sm['week_rating'])},
+<p style="font-size:12px;color:#666;margin:2px 0 8px;">Average rating on your meetings: {self.wk_lbl.lower()} {self._fmt(sm['week_rating'])},
 semester {self._fmt(sm['avg_rating'])}.{rank_txt}</p>
 {my_list}
 <h3 style="color:{NAVY};margin-bottom:4px;">Overall class activity</h3>
-{self._cards([(wk_all, 'All meetings this week', GREEN), (s_all['week_students'], 'Students this week', GREEN),
+{self._cards([(s_all['total'], 'All meetings, semester', NAVY), (s_all['students'], 'Students, semester', NAVY),
+              (wk_all, f'All meetings, {self.wk_lbl.lower()}', GREEN), (s_all['week_students'], f'Students, {self.wk_lbl.lower()}', GREEN)]
+             if self.final else
+             [(wk_all, 'All meetings this week', GREEN), (s_all['week_students'], 'Students this week', GREEN),
               (s_all['total'], 'All meetings, semester', NAVY), (s_all['students'], 'Students, semester', NAVY)])}
 {week_tbl}
+{hub_ca}
 <img src="cid:chart" alt="Charts" style="width:100%;max-width:676px;">
-<p style="font-size:12px;color:#666;">Attached: your meetings this week (CSV). Student information is confidential course
+<p style="font-size:12px;color:#666;">Attached: {"all of your semester meetings (CSV)" if self.final else "your meetings this week (CSV)"}. Student information is confidential course
 material – please do not share it outside the teaching team.</p>"""
-        return (self._wrap("Weekly CA Report", f"Elements of Data Science &middot; {self._period()}", inner),
+        return (self._wrap("Final CA Report" if self.final else "Weekly CA Report",
+                           f"Elements of Data Science &middot; {self._period()}", inner),
                 mine, mine_wk, sm)
 
     # ----------------------------------------------------------------------- admin email
@@ -591,7 +659,7 @@ material – please do not share it outside the teaching team.</p>"""
             sd = all_df[all_df["section"] == sec]
             inst = self.instructors.get(sec)
             sec_rows.append([sec, inst["instructor"] if inst else "NOT MAPPED", len(sd),
-                             int((sd["datetime"] >= self.week_start).sum()), sd["student"].nunique()])
+                             int((sd["datetime"] >= self.week_start).sum()), sd["student"].nunique()])  # noqa
         ca_rows = []
         for key, ca in self.cas.items():
             m = all_df[all_df["person"].str.lower().isin(ca["aliases"])]
@@ -601,7 +669,10 @@ material – please do not share it outside the teaching team.</p>"""
 
         hub_html = ""
         act = self.activity
-        if act is not None and not act["roster"].empty:
+        if self.final:
+            if hss is not None:
+                hub_html, self.hub_png, _ = hss.block(self, self.hub_sem, "admin", None, self.hub_note)
+        elif act is not None and not act["roster"].empty:
             roster = act["roster"]
             hub = act["hub"]
             on_hub = sum(1 for u in roster["user"] if hub and hub.get(u, 0) > 0) if hub is not None else "–"
@@ -622,17 +693,36 @@ material – please do not share it outside the teaching team.</p>"""
                         + self._table(["Canvas section", "Class time", "Source", "Students", "Instructor"],
                                       ct_rows))
 
+        recon = ""
+        if self.final:
+            ls = self.load_stats or {}
+            recon = (f"<h3 style='color:{NAVY};'>Reconciliation</h3>"
+                     + self._table(["Item", "Rows"], [
+                         ["Rows read from meetings.json (after test rows removed)", ls.get("rows", "–")],
+                         ["Before the semester start (" + self.semester_start.strftime("%b %d") + ")", ls.get("before_start", "–")],
+                         ["After the semester end (" + self.semester_end.strftime("%b %d") + ")", ls.get("after_end", "–")],
+                         ["Unreadable dates dropped", ls.get("bad_dates", "–")],
+                         ["Counted in this report", ls.get("counted", "–")]])
+                     + "<p style='font-size:12px;color:#666;'>The Dec 21 weekly report showed 115 semester meetings "
+                       "and 75 students: that came from the old Google Sheet, which stopped being updated. "
+                       "The numbers in this final report come from meetings.json only.</p>")
         inner = f"""
-{self._cards([(s_all['week_total'], 'Meetings this week', GREEN), (s_all['total'], 'Semester meetings', NAVY),
+{self._final_banner("admin")}
+{self._cards([(s_all['total'], 'Semester meetings', NAVY), (s_all['students'], 'Unique students', NAVY),
+              (s_all['week_total'], 'Meetings, final week', GREEN), (len(problems), 'Things to fix', ORANGE if problems else GREEN)])
+              if self.final else
+              self._cards([(s_all['week_total'], 'Meetings this week', GREEN), (s_all['total'], 'Semester meetings', NAVY),
               (s_all['students'], 'Unique students', NAVY), (len(problems), 'Things to fix', ORANGE if problems else GREEN)])}
+{recon}
 <h3 style="color:{NAVY};">Needs attention</h3><ul style="font-size:13px;">{prob}</ul>
 {hub_html}
 <h3 style="color:{NAVY};">Sections</h3>
-{self._table(['Section', 'Instructor', 'Semester', 'This week', 'Students'], sec_rows)}
+{self._table(['Section', 'Instructor', 'Semester', self.wk_lbl, 'Students'], sec_rows)}
 <h3 style="color:{NAVY};">CAs</h3>
-{self._table(['CA', 'Email on file', 'This week', 'Semester'], ca_rows)}
+{self._table(['CA', 'Email on file', self.wk_lbl, 'Semester'], ca_rows)}
 <h3 style="color:{NAVY};">Sent this run</h3><ul style="font-size:13px;">{sent_html}</ul>"""
-        return self._wrap("Weekly Report – Admin Summary", self._period(), inner)
+        return self._wrap("FINAL Report – Admin Summary" if self.final else "Weekly Report – Admin Summary",
+                          self._period(), inner)
 
     # ----------------------------------------------------------------------- sending
     def send(self, to, subject, html, images=None, attachments=None, tag="msg"):
@@ -693,6 +783,18 @@ material – please do not share it outside the teaching team.</p>"""
         """JupyterHub hours + roster-matched visits for the last 7 days (optional)."""
         if not env_flag("HUB_ACTIVITY", True):
             return
+        if self.final:                        # whole-semester hours from the 'Weekly activity' tab
+            if hss is None:
+                self.hub_note = "hub_semester_summary.py missing"
+                problems.append(f"Hub summary skipped: {HSS_IMPORT_ERROR}")
+                return
+            sid = os.getenv("ACTIVITY_SHEET_ID") or ""
+            self.hub_sem, self.hub_note = hss.load(sid, self.creds_json, self.semester_start, self.semester_end)
+            if self.hub_note:
+                problems.append(f"Semester hub summary: {self.hub_note}")
+            else:
+                log.info("Semester hub usage: %d student-week rows", len(self.hub_sem))
+            return
         if sa is None:
             problems.append(f"Hub activity skipped: student_activity.py could not be imported ({SA_IMPORT_ERROR})")
             return
@@ -708,6 +810,10 @@ material – please do not share it outside the teaching team.</p>"""
             problems.append(f"Hub activity skipped: {e}")
 
     def run(self):
+        if self.final and not (self.test_to or self.dry_run or os.getenv("CONFIRM_SEND") == "SEND"):
+            log.error("FINAL_REPORT would email real recipients. Run it first with TEST_RECIPIENT (or DRY_RUN), "
+                      "then set CONFIRM_SEND=SEND to distribute.")
+            return 2
         df = self.load_data()
         if df is None or df.empty:
             log.error("No data for this semester – nothing to send")
@@ -752,11 +858,16 @@ material – please do not share it outside the teaching team.</p>"""
                 if self.wordcloud_png:
                     imgs["wordcloud"] = self.wordcloud_png
                 if self.hub_png:
-                    imgs["hubchart"] = self.hub_png
-                attach = [(f"meetings_week_{stamp}.csv", self._csv_bytes(wk))] if len(wk) else []
+                    imgs["hubsem" if self.final else "hubchart"] = self.hub_png
+                if self.final:
+                    attach = [("meetings_fall2026.csv", self._csv_bytes(sdf))] if len(sdf) else []
+                else:
+                    attach = [(f"meetings_week_{stamp}.csv", self._csv_bytes(wk))] if len(wk) else []
                 if self.hub_csv:
                     attach.append((self.hub_csv_name, self.hub_csv))
-                subj = f"Weekly meeting report – {s['week_total']} this week, {s['total']} this semester"
+                subj = (f"FINAL report, Fall 2026 – {s['total']} meetings, {s['students']} students (totals corrected)"
+                        if self.final else
+                        f"Weekly meeting report – {s['week_total']} this week, {s['total']} this semester")
                 ok = self.send(email, subj, html, imgs, attach, tag=f"instructor_{slug(g['name'])}")
                 sent.append(f"{g['name']} ({'ok' if ok else 'FAILED'})")
                 if not ok:
@@ -774,13 +885,21 @@ material – please do not share it outside the teaching team.</p>"""
                 html, mine, mine_wk, sm = self.build_ca(ca, df, s_all)
                 chart = self.ca_chart(ca, df, mine, mine_wk)
                 imgs = {"chart": chart}
-                if QR_PATH.exists():
+                if self.final and self.hub_png:
+                    imgs["hubsem"] = self.hub_png
+                if self.final:
+                    pass
+                elif QR_PATH.exists():
                     imgs["qr"] = QR_PATH.read_bytes()
                 else:
                     problems.append("assets/meeting_form_qr.png is missing – CA emails sent without QR")
-                subj = f"CA weekly report – you: {sm['week_total']} this week, {sm['total']} total · remember to log every meeting"
-                ok = self.send(ca["email"], subj, html, imgs,
-                               [(f"my_meetings_week_{stamp}.csv", self._csv_bytes(mine_wk))] if len(mine_wk) else [],
+                if self.final:
+                    subj = f"FINAL report, Fall 2026 – you logged {sm['total']} meetings. Thank you!"
+                    cattach = [("my_meetings_fall2026.csv", self._csv_bytes(mine))] if len(mine) else []
+                else:
+                    subj = f"CA weekly report – you: {sm['week_total']} this week, {sm['total']} total · remember to log every meeting"
+                    cattach = [(f"my_meetings_week_{stamp}.csv", self._csv_bytes(mine_wk))] if len(mine_wk) else []
+                ok = self.send(ca["email"], subj, html, imgs, cattach,
                                tag=f"ca_{slug(ca['name'])}")
                 sent.append(f"CA {ca['name']} ({'ok' if ok else 'FAILED'})")
                 if not ok:
@@ -788,10 +907,13 @@ material – please do not share it outside the teaching team.</p>"""
 
         # ---- admin (last, so it can report everything above)
         if self.admin_email:
+            self.hub_png = None
             html = self.build_admin(df, s_all, sent, problems)
             n_sent = sum(1 for x in sent if "(ok)" in x)
-            self.send(self.admin_email, f"Weekly report summary – {n_sent} sent, {len(problems)} issue(s)",
-                      html, tag="admin_summary")
+            subj = (f"FINAL report summary – {s_all['total']} meetings, {n_sent} sent, {len(problems)} issue(s)"
+                    if self.final else f"Weekly report summary – {n_sent} sent, {len(problems)} issue(s)")
+            self.send(self.admin_email, subj, html,
+                      {"hubsem": self.hub_png} if (self.final and self.hub_png) else None, tag="admin_summary")
         log.info("Done. %d emails, %d issues", sum(1 for x in sent if "(ok)" in x or "(FAILED)" in x), len(problems))
         for p in problems:
             log.warning("Issue: %s", p)           # no student names are logged
@@ -800,9 +922,12 @@ material – please do not share it outside the teaching team.</p>"""
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--final", action="store_true", help="end-of-semester FINAL report (same as FINAL_REPORT=true)")
     ap.add_argument("--dry-run", action="store_true", help="write HTML previews to ./preview, send nothing")
-    ap.add_argument("--csv", help="read meetings from a local CSV instead of Google Sheets")
+    ap.add_argument("--csv", help="read meetings from a local CSV instead of meetings.json")
     a = ap.parse_args()
+    if a.final:
+        os.environ["FINAL_REPORT"] = "true"
     rep = Reporter(dry_run=a.dry_run, csv_path=a.csv)
     rep.wordcloud_png = None
     sys.exit(rep.run())
