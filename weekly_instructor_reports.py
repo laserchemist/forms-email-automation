@@ -84,6 +84,7 @@ log = logging.getLogger("weekly")
 HERE = Path(__file__).resolve().parent
 ET = ZoneInfo("America/New_York")          # sheet times are Eastern; GitHub runners are UTC
 DEFAULT_FORM_URL = "https://forms.cloud.microsoft/r/5zNSiU70si?origin=QRCode"
+HOLIDAY_GIF = HERE / "assets" / "holiday_greeting.gif"
 DEFAULT_CA_SURVEY_URL = "https://forms.cloud.microsoft/r/g5GE3H3SN9"
 QR_PATH = HERE / "assets" / "meeting_form_qr.png"
 
@@ -135,6 +136,7 @@ class Reporter:
         self.semester_end = (pd.Timestamp(os.getenv("SEMESTER_END") or "2026-12-12")
                              + pd.Timedelta(days=1) - pd.Timedelta(seconds=1))
         self.final = env_flag("FINAL_REPORT", False)
+        self.cc = (os.getenv("CC_EMAIL") or "").strip()      # copied on every real email (not on tests)
         self.load_stats = {}
         self.dry_run = dry_run or env_flag("DRY_RUN", False)
         self.csv_path = csv_path
@@ -536,14 +538,20 @@ Automated report &middot; generated {datetime.now(ET).strftime('%b %d, %Y %I:%M 
                        f"{self.semester_start.strftime('%b %d')} – {self.semester_end.strftime('%b %d, %Y')}, "
                        "including all the meetings you logged.",
                  "admin": "Reconciliation with the earlier reports is shown below."}[who]
-        return (f"<table width='100%' cellspacing='0' cellpadding='0' style='margin:0 0 18px;background:#eaf4ec;"
+        greeting = ("<img src='cid:holiday' alt='Happy Holidays and Happy New Year! Thanks for all your "
+                    "contributions to a great semester.' width='676' style='display:block;width:100%;max-width:676px;"
+                    "height:auto;border:0;margin:0 0 6px;'>"
+                    "<p style='margin:6px 0 16px;font-size:17px;font-weight:bold;color:#a41e35;text-align:center;'>"
+                    "Happy Holidays and Happy New Year! Thanks for all your contributions to a great semester.</p>")
+        return (greeting
+                + f"<table width='100%' cellspacing='0' cellpadding='0' style='margin:0 0 18px;background:#eaf4ec;"
                 f"border:1px solid #b9dcc2;'><tr><td style='padding:16px 18px;'>"
                 f"<div style='font-size:16px;font-weight:bold;color:#1d6b3a;'>This is the FINAL report for Fall 2026</div>"
                 f"<p style='margin:8px 0 6px;font-size:13px;line-height:1.55;'>The totals in this report have been "
-                f"<b>corrected</b>. Earlier weekly reports were built from an out-of-date copy of the meeting log and "
-                f"<b>undercounted</b> meetings; this one uses the complete record. {extra}</p>"
-                f"<p style='margin:6px 0 0;font-size:13px;line-height:1.55;'>Thank you for being part of a great "
-                f"semester for the students.</p></td></tr></table>")
+                f"<b>corrected</b>. The earlier weekly reports contained <b>inaccurate information</b>: a Microsoft "
+                f"automation workflow (Power Automate) timed out, so some meeting records never reached the report data. "
+                f"This final report uses the complete, corrected record. {extra}</p>"
+                f"</td></tr></table>")
 
     @staticmethod
     def _fmt(x, nd=1):
@@ -798,7 +806,9 @@ material – please do not share it outside the teaching team.</p>"""
     # ----------------------------------------------------------------------- sending
     def send(self, to, subject, html, images=None, attachments=None, tag="msg"):
         """images: {cid: png_bytes}; attachments: [(filename, bytes)]"""
-        images, attachments = images or {}, attachments or []
+        images, attachments = dict(images or {}), attachments or []
+        if self.final and "cid:holiday" in html and HOLIDAY_GIF.exists():
+            images["holiday"] = HOLIDAY_GIF.read_bytes()
         if self.test_to:
             subject = f"[TEST – would go to {to or '(no email on file)'}] {subject}"
             to = self.test_to
@@ -807,7 +817,8 @@ material – please do not share it outside the teaching team.</p>"""
             out.mkdir(exist_ok=True)
             page = html
             for cid, data in images.items():
-                page = page.replace(f"cid:{cid}", "data:image/png;base64," + base64.b64encode(data).decode())
+                mime = "gif" if data[:3] == b"GIF" else "png"
+                page = page.replace(f"cid:{cid}", f"data:image/{mime};base64," + base64.b64encode(data).decode())
             (out / f"{tag}.html").write_text(f"<!-- To: {to} | Subject: {subject} -->\n{page}", encoding="utf-8")
             log.info("DRY RUN – wrote preview/%s.html (would send to %s)", tag, to)
             return True
@@ -816,15 +827,19 @@ material – please do not share it outside the teaching team.</p>"""
             return False
         root = MIMEMultipart("mixed")
         root["From"], root["To"], root["Subject"] = self.email_user, to, subject
+        cc = self.cc if (self.cc and not self.test_to and self.cc.lower() not in to.lower()) else ""
+        if cc:
+            root["Cc"] = cc
         rel = MIMEMultipart("related")
         alt = MIMEMultipart("alternative")
         alt.attach(MIMEText(re.sub(r"<[^>]+>", " ", html)[:1500] + "\n(Open in an HTML-capable mail client.)", "plain"))
         alt.attach(MIMEText(html, "html"))
         rel.attach(alt)
         for cid, data in images.items():
-            img = MIMEImage(data, _subtype="png")
+            sub = "gif" if data[:3] == b"GIF" else "png"
+            img = MIMEImage(data, _subtype=sub)
             img.add_header("Content-ID", f"<{cid}>")
-            img.add_header("Content-Disposition", "inline", filename=f"{cid}.png")
+            img.add_header("Content-Disposition", "inline", filename=f"{cid}.{sub}")
             rel.attach(img)
         root.attach(rel)
         for fname, data in attachments:
@@ -838,6 +853,8 @@ material – please do not share it outside the teaching team.</p>"""
                 srv.starttls()
                 srv.login(self.email_user, self.email_password)
                 srv.send_message(root)
+            log.info("SENT %s -> %d recipient(s)%s", tag, len([x for x in to.split(",") if x.strip()]),
+                     " + cc" if cc else "")
             return True
         except Exception as e:
             log.error("Send failed for %s: %s", tag, e)
@@ -885,6 +902,9 @@ material – please do not share it outside the teaching team.</p>"""
             log.error("FINAL_REPORT would email real recipients. Run it first with TEST_RECIPIENT (or DRY_RUN), "
                       "then set CONFIRM_SEND=SEND to distribute.")
             return 2
+        log.info("MODE: %s | recipients=%s | cc=%s", "FINAL" if self.final else "weekly",
+                 ("TEST (only %s)" % self.test_to) if self.test_to else ("DRY RUN" if self.dry_run else "REAL"),
+                 "yes" if self.cc else "no")
         df = self.load_data()
         if df is None or df.empty:
             log.error("No data for this semester – nothing to send")
@@ -989,7 +1009,11 @@ material – please do not share it outside the teaching team.</p>"""
         log.info("Done. %d emails, %d issues", sum(1 for x in sent if "(ok)" in x or "(FAILED)" in x), len(problems))
         for p in problems:
             log.warning("Issue: %s", p)           # no student names are logged
-        return 0
+        n_ok = sum(1 for x in sent if "(ok)" in x)
+        n_fail = sum(1 for x in sent if "(FAILED)" in x)
+        log.info("RESULT: %d sent, %d failed%s", n_ok, n_fail,
+                 " (dry run: nothing was actually sent)" if self.dry_run else "")
+        return 1 if n_fail else 0       # a failed send turns the GitHub run red
 
 
 def main():
