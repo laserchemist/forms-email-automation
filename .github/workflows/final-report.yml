@@ -58,6 +58,7 @@ jobs:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
           ACTIVITY_SHEET_ID: ${{ vars.ACTIVITY_SHEET_ID || secrets.ACTIVITY_SHEET_ID }}
           ADMIN_EMAIL: jonathan.m.smith@temple.edu
+          CC_EMAIL: jonathan.m.smith@temple.edu   # copied on every real email
           SEMESTER_START: ${{ vars.SEMESTER_START || '2026-08-24' }}
           SEMESTER_END: '2026-12-12'
           MEETING_FORM_URL: ${{ vars.MEETING_FORM_URL || 'https://forms.cloud.microsoft/r/5zNSiU70si?origin=QRCode' }}
